@@ -67,9 +67,10 @@ const UI_COPY: Record<
 
 function formatSlotHKT(slot: string | null, lang: Lang): string | null {
   if (!slot) return null;
-  const match = slot.match(/^(\d{4})-(\d{2})-(\d{2})-(\d{2})(\d{2})$/);
+  const match = slot.match(/^(\d{4})-(\d{2})-(\d{2})-(\d{2})(\d{2})?$/);
   if (!match) return slot;
-  const [, , mm, dd, hh, min] = match;
+  const [, , mm, dd, hh, rawMin] = match;
+  const min = rawMin ?? '00';
   if (lang === 'en') return `${Number(mm)}/${Number(dd)} ${hh}:${min} HKT`;
   if (lang === 'zh_cn') return `${Number(mm)}月${Number(dd)}日 ${hh}:${min} HKT`;
   return `${Number(mm)}月${Number(dd)}日 ${hh}:${min} HKT`;
@@ -128,10 +129,13 @@ export default function NewsFeed({ articles }: { articles: Article[] }) {
   }, [articles, selectedTeam]);
 
   const latestSlot = useMemo(() => {
+    let maxSlot: string | null = null;
     for (const a of articles) {
-      if (a.fetched_slot) return a.fetched_slot;
+      if (a.fetched_slot && (!maxSlot || a.fetched_slot > maxSlot)) {
+        maxSlot = a.fetched_slot;
+      }
     }
-    return null;
+    return maxSlot;
   }, [articles]);
 
   const formattedSlot = formatSlotHKT(latestSlot, lang);

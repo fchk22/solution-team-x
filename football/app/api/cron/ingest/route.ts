@@ -128,9 +128,9 @@ function getFetchedSlotHKT(): string {
   const yyyy = hkt.getUTCFullYear();
   const mm = String(hkt.getUTCMonth() + 1).padStart(2, '0');
   const dd = String(hkt.getUTCDate()).padStart(2, '0');
-  const hour = hkt.getUTCHours();
-  const slot = hour < 10 ? '0600' : hour < 16 ? '1200' : '1800';
-  return `${yyyy}-${mm}-${dd}-${slot}`;
+  const hh = String(hkt.getUTCHours()).padStart(2, '0');
+  const min = String(hkt.getUTCMinutes()).padStart(2, '0');
+  return `${yyyy}-${mm}-${dd}-${hh}${min}`;
 }
 
 function decodeXml(str: string): string {
