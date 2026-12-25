@@ -11,6 +11,18 @@ const FEEDS = [
     url: 'https://www.thesun.co.uk/sport/football/premierleague/feed/',
   },
   {
+    source: 'bbc_sport',
+    url: 'https://feeds.bbci.co.uk/sport/football/rss.xml',
+  },
+  {
+    source: 'the_guardian',
+    url: 'https://www.theguardian.com/football/rss',
+  },
+  {
+    source: 'talksport',
+    url: 'https://talksport.com/football/premier-league/feed/',
+  },
+  {
     source: 'sky_sports',
     url: 'https://www.skysports.com/rss/12040',
   },
@@ -24,14 +36,14 @@ const FEEDS = [
   },
 ];
 
-const MAX_PER_FEED = 20;
+const MAX_PER_FEED = 15;
 const MAX_TOTAL_ENRICH = 16;
 const MAX_IMAGE_REFRESH = 6;
 const CONCURRENCY = 4;
 const TIME_BUDGET_MS = 48_000;
 
 const NON_PL_PATTERN =
-  /\b(mls|nwsl|la liga|serie a|bundesliga|ligue 1|copa america|concacaf|uswnt|usmnt|womens? super league|wsl|tennis|rugby|golf|f1|formula 1|nba|nfl|mlb)\b/i;
+  /\b(mls|nwsl|la liga|serie a|bundesliga|ligue 1|copa america|concacaf|uswnt|usmnt|womens? super league|wsl|scottish|spfl|championship|league one|league two|tennis|rugby|golf|f1|formula 1|nba|nfl|mlb)\b/i;
 
 const PL_HINT_PATTERN =
   /\b(premier league|epl|arsenal|aston villa|bournemouth|brentford|brighton|chelsea|crystal palace|everton|fulham|ipswich|leicester|liverpool|man(?:chester)? city|man(?:chester)? utd|manchester united|newcastle|nottingham forest|southampton|tottenham|spurs|west ham|wolves|wolverhampton)\b/i;
@@ -101,6 +113,8 @@ function scorePlCandidate(item: RawItem): number {
   const hay = `${item.title_en} ${item.summary_en} ${item.url}`;
   let score = 0;
   if (item.source === 'the_sun' && item.url.includes('/premierleague/')) score += 5;
+  if (item.source === 'talksport' && item.url.includes('/premier-league/')) score += 5;
+  if (item.source === 'bbc_sport' || item.source === 'the_guardian') score += 2;
   if (PL_HINT_PATTERN.test(hay)) score += 4;
   if (NON_PL_PATTERN.test(hay)) score -= 6;
   return score;
@@ -403,7 +417,6 @@ async function enrichWithOpenRouter(item: RawItem) {
     if (!msg.startsWith('TRUNCATED_LENGTH')) {
       throw err;
     }
-    // Retry once with higher token ceiling and non-strict JSON mode
     const retryRes = await callOpenRouter(apiKey, model, item, false, 4096);
     return await parseAndValidateChoice(retryRes, model, item);
   }
