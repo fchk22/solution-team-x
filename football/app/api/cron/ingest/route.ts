@@ -55,9 +55,9 @@ const EnrichedSchema = z.object({
     .transform((v) => (v ?? []).map((t) => t.trim()).filter(Boolean)),
   title_zh_hk: z.string().nullable().optional(),
   title_zh_cn: z.string().nullable().optional(),
-  bullets_en: z.array(z.string()).min(3).max(6).optional(),
-  bullets_zh_hk: z.array(z.string()).min(3).max(6).optional(),
-  bullets_zh_cn: z.array(z.string()).min(3).max(6).optional(),
+  bullets_en: z.array(z.string()).length(5),
+  bullets_zh_hk: z.array(z.string()).length(5),
+  bullets_zh_cn: z.array(z.string()).length(5),
 });
 
 const BULLETS_JSON_SCHEMA = {
@@ -267,14 +267,15 @@ async function callOpenRouter(
   apiKey: string,
   model: string,
   item: RawItem,
-  useStrictSchema: boolean
+  useStrictSchema: boolean,
+  maxTokens: number
 ) {
   const messages = [
     {
       role: 'system',
       content: [
         'You are a Premier League football news editor.',
-        'Summarize the RSS item into EXACTLY 5 concise, factual bullet points in English (bullets_en), Hong Kong Traditional Chinese (bullets_zh_hk), and Mainland Simplified Chinese (bullets_zh_cn).',
+        'Summarize the RSS item into EXACTLY 5 short, complete, factual bullet points (each under 22 words or 35 Chinese characters, ending with punctuation) in English (bullets_en), Hong Kong Traditional Chinese (bullets_zh_hk), and Mainland Simplified Chinese (bullets_zh_cn).',
         'Do NOT translate or reproduce full articles.',
         'Keep short localized titles in title_zh_hk and title_zh_cn (do not alter title_en).',
         'Set is_premier_league to true ONLY if primarily about the English Premier League; if true, set league to "Premier League".',
@@ -294,7 +295,7 @@ async function callOpenRouter(
   const payload: Record<string, unknown> = {
     model,
     temperature: 0.2,
-    max_tokens: 2400,
+    max_tokens: maxTokens,
     plugins: [{ id: 'response-healing' }],
     messages,
   };
@@ -325,19 +326,7 @@ async function callOpenRouter(
   });
 }
 
-async function enrichWithOpenRouter(item: RawItem) {
-  const apiKey = process.env.OPENROUTER_API_KEY;
-  const model = process.env.OPENROUTER_MODEL || 'deepseek/deepseek-v4.1-flash';
-
-  if (!apiKey) {
-    throw new Error('Missing OPENROUTER_API_KEY');
-  }
-
-  let res = await callOpenRouter(apiKey, model, item, true);
-  if (res.status === 400 || res.status === 404 || res.status === 422) {
-    res = await callOpenRouter(apiKey, model, item, false);
-  }
-
+async function parseAndValidateChoice(res: Response, model: string, item: RawItem) {
   if (!res.ok) {
     const bodyText = await res.text();
     throw new Error(`OpenRouter ${res.status} (${model}): ${bodyText.slice(0, 240)}`);
@@ -347,6 +336,10 @@ async function enrichWithOpenRouter(item: RawItem) {
   const choice = data?.choices?.[0];
   if (!choice) {
     throw new Error(`OpenRouter empty choice (${model})`);
+  }
+
+  if (choice.finish_reason === 'length') {
+    throw new Error(`TRUNCATED_LENGTH (${model})`);
   }
 
   const content = choice?.message?.content;
@@ -372,8 +365,9 @@ async function enrichWithOpenRouter(item: RawItem) {
   const bulletsHk = normalizeBullets(d.bullets_zh_hk, 'zh_hk');
   const bulletsCn = normalizeBullets(d.bullets_zh_cn, 'zh_cn');
 
-  const hasValidFiveBullets =
-    bulletsEn.length === 5 && bulletsHk.length === 5 && bulletsCn.length === 5;
+  if (bulletsEn.length !== 5 || bulletsHk.length !== 5 || bulletsCn.length !== 5) {
+    throw new Error('Incomplete 5-bullet arrays after normalization');
+  }
 
   return {
     is_premier_league: d.is_premier_league,
@@ -385,8 +379,34 @@ async function enrichWithOpenRouter(item: RawItem) {
     bullets_en: bulletsEn,
     bullets_zh_hk: bulletsHk,
     bullets_zh_cn: bulletsCn,
-    enrichment_status: hasValidFiveBullets ? 'done' : 'partial',
+    enrichment_status: 'done' as const,
   };
+}
+
+async function enrichWithOpenRouter(item: RawItem) {
+  const apiKey = process.env.OPENROUTER_API_KEY;
+  const model = process.env.OPENROUTER_MODEL || 'deepseek/deepseek-v4.1-flash';
+
+  if (!apiKey) {
+    throw new Error('Missing OPENROUTER_API_KEY');
+  }
+
+  let res = await callOpenRouter(apiKey, model, item, true, 3200);
+  if (res.status === 400 || res.status === 404 || res.status === 422) {
+    res = await callOpenRouter(apiKey, model, item, false, 3200);
+  }
+
+  try {
+    return await parseAndValidateChoice(res, model, item);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!msg.startsWith('TRUNCATED_LENGTH')) {
+      throw err;
+    }
+    // Retry once with higher token ceiling and non-strict JSON mode
+    const retryRes = await callOpenRouter(apiKey, model, item, false, 4096);
+    return await parseAndValidateChoice(retryRes, model, item);
+  }
 }
 
 async function runWithConcurrency<T>(

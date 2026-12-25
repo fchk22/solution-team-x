@@ -30,7 +30,7 @@ export type Article = {
 const UI_COPY: Record<
   Lang,
   {
-    disclaimer: string;
+    footerNotice: string;
     allTeams: string;
     articleCount: (n: number) => string;
     updatedAt: string;
@@ -39,8 +39,8 @@ const UI_COPY: Record<
   }
 > = {
   en: {
-    disclaimer:
-      'AI-generated 5-point summaries and bilingual player labels are provided for quick reading and may contain inaccuracies. Always verify details with the original source.',
+    footerNotice:
+      'The news articles are summarised by AI and may make mistakes, please refer to the original.',
     allTeams: 'All Teams',
     articleCount: (n) => `${n} ${n === 1 ? 'article' : 'articles'}`,
     updatedAt: 'Last updated',
@@ -48,8 +48,7 @@ const UI_COPY: Record<
     empty: 'No Premier League articles match this filter.',
   },
   zh_hk: {
-    disclaimer:
-      '此頁 5 點摘要及中英球員標註由 AI 自動整理，僅供快速參考，或有出入；請以原文為準。',
+    footerNotice: '新聞由 AI 摘要，可能會出錯，請以原文為準。',
     allTeams: '全部球隊',
     articleCount: (n) => `共 ${n} 篇文章`,
     updatedAt: '最後更新於',
@@ -57,8 +56,7 @@ const UI_COPY: Record<
     empty: '目前沒有符合此篩選條件的英超新聞。',
   },
   zh_cn: {
-    disclaimer:
-      '本页 5 点摘要及中英球员标注由 AI 自动整理，仅供参考，可能存在偏差；请以原文为准。',
+    footerNotice: '新闻由 AI 摘要，可能会出错，请以原文为准。',
     allTeams: '全部球队',
     articleCount: (n) => `共 ${n} 篇文章`,
     updatedAt: '最后更新于',
@@ -140,13 +138,6 @@ export default function NewsFeed({ articles }: { articles: Article[] }) {
 
   return (
     <div className="space-y-6">
-      <div
-        role="note"
-        className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-950"
-      >
-        {copy.disclaimer}
-      </div>
-
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-zinc-200 bg-white p-4">
         <div className="flex flex-wrap items-center gap-3">
           <div className="inline-flex rounded-lg border border-zinc-200 bg-zinc-100 p-0.5">
@@ -272,6 +263,10 @@ export default function NewsFeed({ articles }: { articles: Article[] }) {
           })}
         </div>
       )}
+
+      <footer className="pt-4 text-center text-xs text-zinc-500">
+        {copy.footerNotice}
+      </footer>
     </div>
   );
 }
