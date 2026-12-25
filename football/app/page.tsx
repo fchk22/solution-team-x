@@ -2,14 +2,36 @@ import { Suspense } from 'react';
 import { createClient } from '@/lib/supabase/server';
 import NewsFeed, { type Article } from '@/components/NewsFeed';
 
+export const revalidate = 60;
+
+const SELECT_COLUMNS = [
+  'id',
+  'source',
+  'url',
+  'image_url',
+  'league',
+  'team',
+  'tags',
+  'title_en',
+  'summary_en',
+  'title_zh_hk',
+  'summary_zh_hk',
+  'title_zh_cn',
+  'summary_zh_cn',
+  'bullets_en',
+  'bullets_zh_hk',
+  'bullets_zh_cn',
+  'enrichment_status',
+  'published_at',
+  'fetched_slot',
+].join(', ');
+
 async function ArticlesSection() {
   const supabase = await createClient();
 
   const { data, error } = await supabase
     .from('articles')
-    .select(
-      'id, source, url, image_url, league, team, tags, title_en, summary_en, title_zh_hk, summary_zh_hk, title_zh_cn, summary_zh_cn, published_at'
-    )
+    .select(SELECT_COLUMNS)
     .eq('league', 'Premier League')
     .order('published_at', { ascending: false })
     .limit(60);
@@ -18,29 +40,27 @@ async function ArticlesSection() {
     console.error('Failed to load articles:', error);
   }
 
-  const articles = (data ?? []) as Article[];
-  const lastUpdatedAt = articles[0]?.published_at ?? null;
-
-  return <NewsFeed articles={articles} lastUpdatedAt={lastUpdatedAt} />;
+  const articles = (data ?? []) as unknown as Article[];
+  return <NewsFeed articles={articles} />;
 }
 
-export default function Home() {
+export default function HomePage() {
   return (
-    <main className="min-h-screen bg-zinc-50 px-4 py-8 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100">
-      <div className="mx-auto max-w-6xl">
-        <header className="mb-4">
-          <h1 className="text-2xl font-bold tracking-tight sm:text-3xl">
+    <main className="min-h-screen bg-zinc-50 text-zinc-900">
+      <div className="mx-auto max-w-6xl px-4 py-8 sm:px-6 lg:px-8">
+        <header className="mb-6">
+          <h1 className="text-3xl font-bold tracking-tight text-zinc-950">
             Premier League News
           </h1>
         </header>
 
         <Suspense
           fallback={
-            <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-3">
-              {Array.from({ length: 6 }).map((_, idx) => (
+            <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
+              {Array.from({ length: 4 }).map((_, i) => (
                 <div
-                  key={idx}
-                  className="h-64 animate-pulse rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900"
+                  key={i}
+                  className="h-80 animate-pulse rounded-2xl border border-zinc-200 bg-white"
                 />
               ))}
             </div>
