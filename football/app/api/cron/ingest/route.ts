@@ -24,11 +24,11 @@ const FEEDS = [
   },
 ];
 
-const MAX_PER_FEED = 12;
-const MAX_TOTAL_ENRICH = 10;
-const MAX_IMAGE_REFRESH = 4;
+const MAX_PER_FEED = 20;
+const MAX_TOTAL_ENRICH = 16;
+const MAX_IMAGE_REFRESH = 6;
 const CONCURRENCY = 4;
-const TIME_BUDGET_MS = 45_000;
+const TIME_BUDGET_MS = 48_000;
 
 const NON_PL_PATTERN =
   /\b(mls|nwsl|la liga|serie a|bundesliga|ligue 1|copa america|concacaf|uswnt|usmnt|womens? super league|wsl|tennis|rugby|golf|f1|formula 1|nba|nfl|mlb)\b/i;
@@ -263,6 +263,68 @@ function parseRss(xml: string, source: string): RawItem[] {
   return items.slice(0, MAX_PER_FEED);
 }
 
+async function callOpenRouter(
+  apiKey: string,
+  model: string,
+  item: RawItem,
+  useStrictSchema: boolean
+) {
+  const messages = [
+    {
+      role: 'system',
+      content: [
+        'You are a Premier League football news editor.',
+        'Summarize the RSS item into EXACTLY 5 concise, factual bullet points in English (bullets_en), Hong Kong Traditional Chinese (bullets_zh_hk), and Mainland Simplified Chinese (bullets_zh_cn).',
+        'Do NOT translate or reproduce full articles.',
+        'Keep short localized titles in title_zh_hk and title_zh_cn (do not alter title_en).',
+        'Set is_premier_league to true ONLY if primarily about the English Premier League; if true, set league to "Premier League".',
+        'Set team to the single primary Premier League club name in English (e.g. "Arsenal", "Liverpool") or "General".',
+        'In title_zh_hk, bullets_zh_hk, title_zh_cn, and bullets_zh_cn, EVERY football player or manager mention MUST dynamically include their English name in parentheses on first mention in each field, e.g. 般奴費南迪斯 (Bruno Fernandes). Do NOT wrap club names in parentheses.',
+      ].join(' '),
+    },
+    {
+      role: 'user',
+      content: JSON.stringify({
+        title_en: item.title_en,
+        summary_en: item.summary_en,
+      }),
+    },
+  ];
+
+  const payload: Record<string, unknown> = {
+    model,
+    temperature: 0.2,
+    max_tokens: 2400,
+    plugins: [{ id: 'response-healing' }],
+    messages,
+  };
+
+  if (useStrictSchema) {
+    payload.response_format = {
+      type: 'json_schema',
+      json_schema: {
+        name: 'pl_bullets_summary',
+        strict: true,
+        schema: BULLETS_JSON_SCHEMA,
+      },
+    };
+  } else {
+    payload.response_format = { type: 'json_object' };
+  }
+
+  return fetch('https://openrouter.ai/api/v1/chat/completions', {
+    method: 'POST',
+    signal: AbortSignal.timeout(22_000),
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+      'HTTP-Referer': 'https://football.solutionteamx.com',
+      'X-Title': 'Premier League News',
+    },
+    body: JSON.stringify(payload),
+  });
+}
+
 async function enrichWithOpenRouter(item: RawItem) {
   const apiKey = process.env.OPENROUTER_API_KEY;
   const model = process.env.OPENROUTER_MODEL || 'deepseek/deepseek-v4.1-flash';
@@ -271,66 +333,25 @@ async function enrichWithOpenRouter(item: RawItem) {
     throw new Error('Missing OPENROUTER_API_KEY');
   }
 
-  const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-    method: 'POST',
-    signal: AbortSignal.timeout(18_000),
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-      'HTTP-Referer': 'https://football.solutionteamx.com',
-      'X-Title': 'Premier League News',
-    },
-    body: JSON.stringify({
-      model,
-      temperature: 0.2,
-      max_tokens: 1500,
-      provider: { require_parameters: true },
-      plugins: [{ id: 'response-healing' }],
-      response_format: {
-        type: 'json_schema',
-        json_schema: {
-          name: 'pl_bullets_summary',
-          strict: true,
-          schema: BULLETS_JSON_SCHEMA,
-        },
-      },
-      messages: [
-        {
-          role: 'system',
-          content: [
-            'You are a Premier League football news editor.',
-            'Summarize the RSS item into EXACTLY 5 concise, factual bullet points in English (bullets_en), Hong Kong Traditional Chinese (bullets_zh_hk), and Mainland Simplified Chinese (bullets_zh_cn).',
-            'Do NOT translate or reproduce full articles.',
-            'Keep short localized titles in title_zh_hk and title_zh_cn (do not alter title_en).',
-            'Set is_premier_league to true ONLY if primarily about the English Premier League; if true, set league to "Premier League".',
-            'Set team to the single primary Premier League club name in English (e.g. "Arsenal", "Liverpool") or "General".',
-            'In title_zh_hk, bullets_zh_hk, title_zh_cn, and bullets_zh_cn, EVERY football player or manager mention MUST dynamically include their English name from the source text or your football knowledge in parentheses on first mention in each field, e.g. 般奴費南迪斯 (Bruno Fernandes) or 布鲁诺·费尔南德斯 (Bruno Fernandes). Never use a static lookup list or literal placeholders.',
-          ].join(' '),
-        },
-        {
-          role: 'user',
-          content: JSON.stringify({
-            title_en: item.title_en,
-            summary_en: item.summary_en,
-          }),
-        },
-      ],
-    }),
-  });
+  let res = await callOpenRouter(apiKey, model, item, true);
+  if (res.status === 400 || res.status === 404 || res.status === 422) {
+    res = await callOpenRouter(apiKey, model, item, false);
+  }
 
   if (!res.ok) {
-    throw new Error(`OpenRouter error ${res.status}: ${await res.text()}`);
+    const bodyText = await res.text();
+    throw new Error(`OpenRouter ${res.status} (${model}): ${bodyText.slice(0, 240)}`);
   }
 
   const data = await res.json();
   const choice = data?.choices?.[0];
-  if (!choice || choice.finish_reason === 'length') {
-    throw new Error('OpenRouter truncated or returned empty choice');
+  if (!choice) {
+    throw new Error(`OpenRouter empty choice (${model})`);
   }
 
   const content = choice?.message?.content;
   if (!content) {
-    throw new Error('OpenRouter returned empty content');
+    throw new Error(`OpenRouter empty content (finish_reason=${choice.finish_reason})`);
   }
 
   const cleanedContent = String(content)
@@ -341,8 +362,7 @@ async function enrichWithOpenRouter(item: RawItem) {
   const rawJson = JSON.parse(cleanedContent);
   const parsed = EnrichedSchema.safeParse(rawJson);
   if (!parsed.success) {
-    console.error('Zod validation failed:', item.url, parsed.error.flatten());
-    throw new Error('Invalid OpenRouter JSON schema');
+    throw new Error(`Zod validation failed: ${parsed.error.issues[0]?.message ?? 'invalid'}`);
   }
 
   const d = parsed.data;
@@ -460,6 +480,13 @@ export async function GET(request: Request) {
     .sort((a, b) => scorePlCandidate(b) - scorePlCandidate(a))
     .slice(0, MAX_TOTAL_ENRICH);
 
+  const sampleErrors: string[] = [];
+  const recordError = (err: unknown) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.error('Ingest error:', msg);
+    if (sampleErrors.length < 3) sampleErrors.push(msg);
+  };
+
   const results = {
     fetched: rawItems.length,
     unique: uniqueItems.length,
@@ -544,24 +571,25 @@ export async function GET(request: Request) {
         );
 
         if (error) {
-          console.error('Supabase upsert error:', item.url, error);
           results.errors += 1;
+          recordError(`Supabase upsert: ${error.message}`);
         } else {
           results.inserted += 1;
         }
       } catch (err) {
-        console.error('Ingest item failed:', item.external_id, err);
         results.errors += 1;
+        recordError(err);
       }
     }
   );
 
-  // Backfill any existing rows still pending/partial or missing bullets
   const remainingSlots = Math.max(0, MAX_TOTAL_ENRICH - results.inserted);
   if (remainingSlots > 0 && Date.now() - startedAt < TIME_BUDGET_MS) {
     const { data: pendingRows } = await supabase
       .from('articles')
-      .select('id, source, external_id, url, image_url, title_en, summary_en, published_at, enrichment_status')
+      .select(
+        'id, source, external_id, url, image_url, title_en, summary_en, published_at, enrichment_status'
+      )
       .or('enrichment_status.is.null,enrichment_status.neq.done')
       .limit(remainingSlots);
 
@@ -603,11 +631,13 @@ export async function GET(request: Request) {
 
           if (error) {
             results.errors += 1;
+            recordError(`Supabase backfill: ${error.message}`);
           } else {
             results.backfilled += 1;
           }
-        } catch {
+        } catch (err) {
           results.errors += 1;
+          recordError(err);
         }
       }
     );
@@ -619,5 +649,6 @@ export async function GET(request: Request) {
     fetchedSlot,
     feedStatus,
     ...results,
+    sampleErrors,
   });
 }
