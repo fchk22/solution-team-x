@@ -14,10 +14,6 @@ const FEEDS = [
     url: 'https://www.espn.com/espn/rss/soccer/news',
   },
   {
-    source: 'yahoo_uk',
-    url: 'https://uk.sports.yahoo.com/football/premier-league/rss/',
-  },
-  {
     source: 'the_sun',
     url: 'https://www.thesun.co.uk/sport/football/premierleague/feed/',
   },
@@ -28,8 +24,10 @@ const FEEDS = [
 ];
 
 const MAX_PER_FEED = 12;
-const MAX_TOTAL_ENRICH = 48;
-const CONCURRENCY = 3;
+const MAX_TOTAL_ENRICH = 10;
+const MAX_IMAGE_REFRESH = 4;
+const CONCURRENCY = 4;
+const TIME_BUDGET_MS = 45_000;
 
 const EnrichedSchema = z.object({
   is_premier_league: z.boolean().catch(false),
@@ -141,7 +139,7 @@ function normalizeImageUrl(url: string | null, baseUrl?: string): string | null 
 
 async function fetchOgImage(articleUrl: string): Promise<string | null> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 4000);
+  const timer = setTimeout(() => controller.abort(), 3500);
 
   try {
     const res = await fetch(articleUrl, {
@@ -231,6 +229,7 @@ async function enrichWithOpenRouter(item: RawItem) {
 
   const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
     method: 'POST',
+    signal: AbortSignal.timeout(20_000),
     headers: {
       Authorization: `Bearer ${apiKey}`,
       'Content-Type': 'application/json',
@@ -303,11 +302,17 @@ async function enrichWithOpenRouter(item: RawItem) {
 async function runWithConcurrency<T>(
   items: T[],
   limit: number,
+  startedAt: number,
+  onSkippedBudget: () => void,
   worker: (item: T) => Promise<void>
 ) {
   let index = 0;
   const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
     while (index < items.length) {
+      if (Date.now() - startedAt > TIME_BUDGET_MS) {
+        onSkippedBudget();
+        return;
+      }
       const current = items[index++];
       await worker(current);
     }
@@ -316,6 +321,7 @@ async function runWithConcurrency<T>(
 }
 
 export async function GET(request: Request) {
+  const startedAt = Date.now();
   const cronSecret = process.env.CRON_SECRET;
   const authHeader = request.headers.get('authorization');
 
@@ -330,9 +336,14 @@ export async function GET(request: Request) {
   const feedStatus: Record<string, string> = {};
 
   for (const feed of FEEDS) {
+    if (Date.now() - startedAt > TIME_BUDGET_MS) {
+      feedStatus[feed.source] = 'skipped_budget';
+      continue;
+    }
     try {
       const res = await fetch(feed.url, {
         next: { revalidate: 0 },
+        signal: AbortSignal.timeout(8000),
         headers: {
           'User-Agent': 'Mozilla/5.0 (compatible; FootballNewsBot/1.0)',
           Accept: 'application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8',
@@ -386,71 +397,96 @@ export async function GET(request: Request) {
     updated_images: 0,
     skipped_existing: existingIds.size,
     skipped_non_pl: 0,
+    skipped_time_budget: 0,
     errors: 0,
   };
 
-  // Refresh images on a few existing articles per run without blocking new inserts
+  // Refresh images on a small set of existing articles only when time budget allows
   const existingToRefresh = uniqueItems
     .filter((i) => existingIds.has(i.external_id) && !existingMap.get(i.external_id)?.image_url)
-    .slice(0, 6);
+    .slice(0, MAX_IMAGE_REFRESH);
 
-  await runWithConcurrency(existingToRefresh, CONCURRENCY, async (item) => {
-    try {
-      const ogImage = await fetchOgImage(item.url);
-      const existingRow = existingMap.get(item.external_id);
-      if (ogImage && existingRow && ogImage !== existingRow.image_url) {
-        await supabase.from('articles').update({ image_url: ogImage }).eq('id', existingRow.id);
-        results.updated_images += 1;
+  await runWithConcurrency(
+    existingToRefresh,
+    CONCURRENCY,
+    startedAt,
+    () => {
+      results.skipped_time_budget += 1;
+    },
+    async (item) => {
+      try {
+        const ogImage = await fetchOgImage(item.url);
+        const existingRow = existingMap.get(item.external_id);
+        if (ogImage && existingRow && ogImage !== existingRow.image_url) {
+          await supabase.from('articles').update({ image_url: ogImage }).eq('id', existingRow.id);
+          results.updated_images += 1;
+        }
+      } catch {
+        // Non-fatal
       }
-    } catch {
-      // Non-fatal
     }
-  });
+  );
 
-  await runWithConcurrency(newItems, CONCURRENCY, async (item) => {
-    try {
-      const enriched = await enrichWithOpenRouter(item);
+  await runWithConcurrency(
+    newItems,
+    CONCURRENCY,
+    startedAt,
+    () => {
+      results.skipped_time_budget += 1;
+    },
+    async (item) => {
+      try {
+        const [enriched, ogImage] = await Promise.all([
+          enrichWithOpenRouter(item),
+          fetchOgImage(item.url),
+        ]);
 
-      if (!enriched.is_premier_league) {
-        results.skipped_non_pl += 1;
-        return;
-      }
+        if (!enriched.is_premier_league) {
+          results.skipped_non_pl += 1;
+          return;
+        }
 
-      const ogImage = await fetchOgImage(item.url);
-      const imageUrl = ogImage ?? item.image_url;
+        const imageUrl = ogImage ?? item.image_url;
 
-      const { error } = await supabase.from('articles').upsert(
-        {
-          source: item.source,
-          external_id: item.external_id,
-          url: item.url,
-          image_url: imageUrl,
-          league: 'Premier League',
-          team: enriched.team,
-          tags: enriched.tags,
-          title_en: item.title_en,
-          summary_en: item.summary_en,
-          title_zh_hk: enriched.title_zh_hk,
-          summary_zh_hk: enriched.summary_zh_hk,
-          title_zh_cn: enriched.title_zh_cn,
-          summary_zh_cn: enriched.summary_zh_cn,
-          published_at: item.published_at,
-          fetched_slot: fetchedSlot,
-        },
-        { onConflict: 'external_id' }
-      );
+        const { error } = await supabase.from('articles').upsert(
+          {
+            source: item.source,
+            external_id: item.external_id,
+            url: item.url,
+            image_url: imageUrl,
+            league: 'Premier League',
+            team: enriched.team,
+            tags: enriched.tags,
+            title_en: item.title_en,
+            summary_en: item.summary_en,
+            title_zh_hk: enriched.title_zh_hk,
+            summary_zh_hk: enriched.summary_zh_hk,
+            title_zh_cn: enriched.title_zh_cn,
+            summary_zh_cn: enriched.summary_zh_cn,
+            published_at: item.published_at,
+            fetched_slot: fetchedSlot,
+          },
+          { onConflict: 'external_id' }
+        );
 
-      if (error) {
-        console.error('Supabase upsert error:', item.url, error);
+        if (error) {
+          console.error('Supabase upsert error:', item.url, error);
+          results.errors += 1;
+        } else {
+          results.inserted += 1;
+        }
+      } catch (err) {
+        console.error('Ingest item failed:', item.external_id, err);
         results.errors += 1;
-      } else {
-        results.inserted += 1;
       }
-    } catch (err) {
-      console.error('Ingest item failed:', item.external_id, err);
-      results.errors += 1;
     }
-  });
+  );
 
-  return NextResponse.json({ ok: true, fetchedSlot, feedStatus, ...results });
+  return NextResponse.json({
+    ok: true,
+    elapsedMs: Date.now() - startedAt,
+    fetchedSlot,
+    feedStatus,
+    ...results,
+  });
 }
