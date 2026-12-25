@@ -1,25 +1,26 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { createAdminClient } from '@/lib/supabase/server';
+import { normalizeBullets, normalizePlayerNames } from '@/lib/players';
 
 export const maxDuration = 60;
 
 const FEEDS = [
   {
-    source: 'sky_sports',
-    url: 'https://www.skysports.com/rss/12040',
-  },
-  {
-    source: 'espn',
-    url: 'https://www.espn.com/espn/rss/soccer/news',
-  },
-  {
     source: 'the_sun',
     url: 'https://www.thesun.co.uk/sport/football/premierleague/feed/',
   },
   {
+    source: 'sky_sports',
+    url: 'https://www.skysports.com/rss/12040',
+  },
+  {
     source: 'mirror',
     url: 'https://www.mirror.co.uk/sport/football/news/?service=rss',
+  },
+  {
+    source: 'espn',
+    url: 'https://www.espn.com/espn/rss/soccer/news',
   },
 ];
 
@@ -28,6 +29,12 @@ const MAX_TOTAL_ENRICH = 10;
 const MAX_IMAGE_REFRESH = 4;
 const CONCURRENCY = 4;
 const TIME_BUDGET_MS = 45_000;
+
+const NON_PL_PATTERN =
+  /\b(mls|nwsl|la liga|serie a|bundesliga|ligue 1|copa america|concacaf|uswnt|usmnt|womens? super league|wsl|tennis|rugby|golf|f1|formula 1|nba|nfl|mlb)\b/i;
+
+const PL_HINT_PATTERN =
+  /\b(premier league|epl|arsenal|aston villa|bournemouth|brentford|brighton|chelsea|crystal palace|everton|fulham|ipswich|leicester|liverpool|man(?:chester)? city|man(?:chester)? utd|manchester united|newcastle|nottingham forest|southampton|tottenham|spurs|west ham|wolves|wolverhampton)\b/i;
 
 const EnrichedSchema = z.object({
   is_premier_league: z.boolean().catch(false),
@@ -47,10 +54,38 @@ const EnrichedSchema = z.object({
     .optional()
     .transform((v) => (v ?? []).map((t) => t.trim()).filter(Boolean)),
   title_zh_hk: z.string().nullable().optional(),
-  summary_zh_hk: z.string().nullable().optional(),
   title_zh_cn: z.string().nullable().optional(),
-  summary_zh_cn: z.string().nullable().optional(),
+  bullets_en: z.array(z.string()).min(3).max(6).optional(),
+  bullets_zh_hk: z.array(z.string()).min(3).max(6).optional(),
+  bullets_zh_cn: z.array(z.string()).min(3).max(6).optional(),
 });
+
+const BULLETS_JSON_SCHEMA = {
+  type: 'object',
+  additionalProperties: false,
+  required: [
+    'is_premier_league',
+    'league',
+    'team',
+    'tags',
+    'title_zh_hk',
+    'title_zh_cn',
+    'bullets_en',
+    'bullets_zh_hk',
+    'bullets_zh_cn',
+  ],
+  properties: {
+    is_premier_league: { type: 'boolean' },
+    league: { type: 'string' },
+    team: { type: 'string' },
+    tags: { type: 'array', items: { type: 'string' } },
+    title_zh_hk: { type: 'string' },
+    title_zh_cn: { type: 'string' },
+    bullets_en: { type: 'array', items: { type: 'string' }, minItems: 5, maxItems: 5 },
+    bullets_zh_hk: { type: 'array', items: { type: 'string' }, minItems: 5, maxItems: 5 },
+    bullets_zh_cn: { type: 'array', items: { type: 'string' }, minItems: 5, maxItems: 5 },
+  },
+} as const;
 
 type RawItem = {
   source: string;
@@ -61,6 +96,15 @@ type RawItem = {
   summary_en: string;
   published_at: string;
 };
+
+function scorePlCandidate(item: RawItem): number {
+  const hay = `${item.title_en} ${item.summary_en} ${item.url}`;
+  let score = 0;
+  if (item.source === 'the_sun' && item.url.includes('/premierleague/')) score += 5;
+  if (PL_HINT_PATTERN.test(hay)) score += 4;
+  if (NON_PL_PATTERN.test(hay)) score -= 6;
+  return score;
+}
 
 function getFetchedSlotHKT(): string {
   const now = new Date();
@@ -229,26 +273,39 @@ async function enrichWithOpenRouter(item: RawItem) {
 
   const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
     method: 'POST',
-    signal: AbortSignal.timeout(20_000),
+    signal: AbortSignal.timeout(18_000),
     headers: {
       Authorization: `Bearer ${apiKey}`,
       'Content-Type': 'application/json',
+      'HTTP-Referer': 'https://football.solutionteamx.com',
+      'X-Title': 'Premier League News',
     },
     body: JSON.stringify({
       model,
       temperature: 0.2,
-      response_format: { type: 'json_object' },
+      max_tokens: 1500,
+      provider: { require_parameters: true },
+      plugins: [{ id: 'response-healing' }],
+      response_format: {
+        type: 'json_schema',
+        json_schema: {
+          name: 'pl_bullets_summary',
+          strict: true,
+          schema: BULLETS_JSON_SCHEMA,
+        },
+      },
       messages: [
         {
           role: 'system',
-          content:
-            'You are a Premier League football news editor. Return ONLY valid JSON with keys: is_premier_league, league, team, tags, title_zh_hk, summary_zh_hk, title_zh_cn, summary_zh_cn. ' +
-            'Set is_premier_league to true ONLY if the article is primarily about the English Premier League (its clubs, players, managers, transfers, or matches). ' +
-            'Set is_premier_league to false for tennis, rugby, NWSL, MLS, La Liga, Serie A, Bundesliga, or other non-Premier League sports/leagues. ' +
-            'If is_premier_league is true, set league strictly to "Premier League". ' +
-            'Set team to the single primary Premier League club name in English (e.g. "Arsenal", "Liverpool"), or "General" if league-wide. ' +
-            'Use standard Hong Kong Traditional Chinese football terms for *_zh_hk and Mainland Simplified Chinese for *_zh_cn. ' +
-            'tags must be an array of short English strings (club names, players, or topics).',
+          content: [
+            'You are a Premier League football news editor.',
+            'Summarize the RSS item into EXACTLY 5 concise, factual bullet points in English (bullets_en), Hong Kong Traditional Chinese (bullets_zh_hk), and Mainland Simplified Chinese (bullets_zh_cn).',
+            'Do NOT translate or reproduce full articles.',
+            'Keep short localized titles in title_zh_hk and title_zh_cn (do not alter title_en).',
+            'Set is_premier_league to true ONLY if primarily about the English Premier League; if true, set league to "Premier League".',
+            'Set team to the single primary Premier League club name in English (e.g. "Arsenal", "Liverpool") or "General".',
+            'In title_zh_hk, bullets_zh_hk, title_zh_cn, and bullets_zh_cn, EVERY football player or manager mention MUST dynamically include their English name from the source text or your football knowledge in parentheses on first mention in each field, e.g. 般奴費南迪斯 (Bruno Fernandes) or 布鲁诺·费尔南德斯 (Bruno Fernandes). Never use a static lookup list or literal placeholders.',
+          ].join(' '),
         },
         {
           role: 'user',
@@ -266,7 +323,12 @@ async function enrichWithOpenRouter(item: RawItem) {
   }
 
   const data = await res.json();
-  const content = data?.choices?.[0]?.message?.content;
+  const choice = data?.choices?.[0];
+  if (!choice || choice.finish_reason === 'length') {
+    throw new Error('OpenRouter truncated or returned empty choice');
+  }
+
+  const content = choice?.message?.content;
   if (!content) {
     throw new Error('OpenRouter returned empty content');
   }
@@ -285,17 +347,25 @@ async function enrichWithOpenRouter(item: RawItem) {
 
   const d = parsed.data;
   const fallbackTitle = item.title_en;
-  const fallbackSummary = item.summary_en || null;
+
+  const bulletsEn = normalizeBullets(d.bullets_en, 'en');
+  const bulletsHk = normalizeBullets(d.bullets_zh_hk, 'zh_hk');
+  const bulletsCn = normalizeBullets(d.bullets_zh_cn, 'zh_cn');
+
+  const hasValidFiveBullets =
+    bulletsEn.length === 5 && bulletsHk.length === 5 && bulletsCn.length === 5;
 
   return {
     is_premier_league: d.is_premier_league,
     league: d.league,
     team: d.team,
     tags: d.tags,
-    title_zh_hk: d.title_zh_hk?.trim() || fallbackTitle,
-    summary_zh_hk: d.summary_zh_hk?.trim() || fallbackSummary,
-    title_zh_cn: d.title_zh_cn?.trim() || fallbackTitle,
-    summary_zh_cn: d.summary_zh_cn?.trim() || fallbackSummary,
+    title_zh_hk: normalizePlayerNames(d.title_zh_hk?.trim() || fallbackTitle),
+    title_zh_cn: normalizePlayerNames(d.title_zh_cn?.trim() || fallbackTitle),
+    bullets_en: bulletsEn,
+    bullets_zh_hk: bulletsHk,
+    bullets_zh_cn: bulletsCn,
+    enrichment_status: hasValidFiveBullets ? 'done' : 'partial',
   };
 }
 
@@ -363,7 +433,6 @@ export async function GET(request: Request) {
     }
   }
 
-  // Deduplicate within the same batch by external_id
   const uniqueItems = Array.from(
     new Map(rawItems.map((item) => [item.external_id, item])).values()
   );
@@ -388,12 +457,14 @@ export async function GET(request: Request) {
 
   const newItems = uniqueItems
     .filter((i) => !existingIds.has(i.external_id))
+    .sort((a, b) => scorePlCandidate(b) - scorePlCandidate(a))
     .slice(0, MAX_TOTAL_ENRICH);
 
   const results = {
     fetched: rawItems.length,
     unique: uniqueItems.length,
     inserted: 0,
+    backfilled: 0,
     updated_images: 0,
     skipped_existing: existingIds.size,
     skipped_non_pl: 0,
@@ -401,7 +472,6 @@ export async function GET(request: Request) {
     errors: 0,
   };
 
-  // Refresh images on a small set of existing articles only when time budget allows
   const existingToRefresh = uniqueItems
     .filter((i) => existingIds.has(i.external_id) && !existingMap.get(i.external_id)?.image_url)
     .slice(0, MAX_IMAGE_REFRESH);
@@ -460,9 +530,13 @@ export async function GET(request: Request) {
             title_en: item.title_en,
             summary_en: item.summary_en,
             title_zh_hk: enriched.title_zh_hk,
-            summary_zh_hk: enriched.summary_zh_hk,
+            summary_zh_hk: enriched.bullets_zh_hk[0] ?? item.summary_en ?? null,
             title_zh_cn: enriched.title_zh_cn,
-            summary_zh_cn: enriched.summary_zh_cn,
+            summary_zh_cn: enriched.bullets_zh_cn[0] ?? item.summary_en ?? null,
+            bullets_en: enriched.bullets_en,
+            bullets_zh_hk: enriched.bullets_zh_hk,
+            bullets_zh_cn: enriched.bullets_zh_cn,
+            enrichment_status: enriched.enrichment_status,
             published_at: item.published_at,
             fetched_slot: fetchedSlot,
           },
@@ -481,6 +555,63 @@ export async function GET(request: Request) {
       }
     }
   );
+
+  // Backfill any existing rows still pending/partial or missing bullets
+  const remainingSlots = Math.max(0, MAX_TOTAL_ENRICH - results.inserted);
+  if (remainingSlots > 0 && Date.now() - startedAt < TIME_BUDGET_MS) {
+    const { data: pendingRows } = await supabase
+      .from('articles')
+      .select('id, source, external_id, url, image_url, title_en, summary_en, published_at, enrichment_status')
+      .or('enrichment_status.is.null,enrichment_status.neq.done')
+      .limit(remainingSlots);
+
+    await runWithConcurrency(
+      pendingRows ?? [],
+      CONCURRENCY,
+      startedAt,
+      () => {
+        results.skipped_time_budget += 1;
+      },
+      async (row) => {
+        try {
+          const enriched = await enrichWithOpenRouter({
+            source: row.source,
+            external_id: row.external_id,
+            url: row.url,
+            image_url: row.image_url,
+            title_en: row.title_en,
+            summary_en: row.summary_en ?? '',
+            published_at: row.published_at,
+          });
+
+          const { error } = await supabase
+            .from('articles')
+            .update({
+              league: enriched.is_premier_league ? 'Premier League' : 'Other',
+              team: enriched.team,
+              tags: enriched.tags,
+              title_zh_hk: enriched.title_zh_hk,
+              summary_zh_hk: enriched.bullets_zh_hk[0] ?? row.summary_en ?? null,
+              title_zh_cn: enriched.title_zh_cn,
+              summary_zh_cn: enriched.bullets_zh_cn[0] ?? row.summary_en ?? null,
+              bullets_en: enriched.bullets_en,
+              bullets_zh_hk: enriched.bullets_zh_hk,
+              bullets_zh_cn: enriched.bullets_zh_cn,
+              enrichment_status: enriched.enrichment_status,
+            })
+            .eq('id', row.id);
+
+          if (error) {
+            results.errors += 1;
+          } else {
+            results.backfilled += 1;
+          }
+        } catch {
+          results.errors += 1;
+        }
+      }
+    );
+  }
 
   return NextResponse.json({
     ok: true,
