@@ -36,11 +36,13 @@ const FEEDS = [
   },
 ];
 
-const MAX_PER_FEED = 15;
-const MAX_TOTAL_ENRICH = 16;
-const MAX_IMAGE_REFRESH = 6;
+const MAX_PER_FEED = 12;
+const MAX_TOTAL_ENRICH = 8;
+const MAX_IMAGE_REFRESH = 4;
 const CONCURRENCY = 4;
-const TIME_BUDGET_MS = 48_000;
+const TIME_BUDGET_MS = 35_000;
+const RETRY_BUDGET_MS = 22_000;
+const OPENROUTER_TIMEOUT_MS = 16_000;
 
 const NON_PL_PATTERN =
   /\b(mls|nwsl|la liga|serie a|bundesliga|ligue 1|copa america|concacaf|uswnt|usmnt|womens? super league|wsl|scottish|spfl|championship|league one|league two|tennis|rugby|golf|f1|formula 1|nba|nfl|mlb)\b/i;
@@ -197,7 +199,7 @@ function normalizeImageUrl(url: string | null, baseUrl?: string): string | null 
 
 async function fetchOgImage(articleUrl: string): Promise<string | null> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 3500);
+  const timer = setTimeout(() => controller.abort(), 3000);
 
   try {
     const res = await fetch(articleUrl, {
@@ -329,7 +331,7 @@ async function callOpenRouter(
 
   return fetch('https://openrouter.ai/api/v1/chat/completions', {
     method: 'POST',
-    signal: AbortSignal.timeout(22_000),
+    signal: AbortSignal.timeout(OPENROUTER_TIMEOUT_MS),
     headers: {
       Authorization: `Bearer ${apiKey}`,
       'Content-Type': 'application/json',
@@ -397,7 +399,7 @@ async function parseAndValidateChoice(res: Response, model: string, item: RawIte
   };
 }
 
-async function enrichWithOpenRouter(item: RawItem) {
+async function enrichWithOpenRouter(item: RawItem, startedAt: number) {
   const apiKey = process.env.OPENROUTER_API_KEY;
   const model = process.env.OPENROUTER_MODEL || 'deepseek/deepseek-v4.1-flash';
 
@@ -414,7 +416,7 @@ async function enrichWithOpenRouter(item: RawItem) {
     return await parseAndValidateChoice(res, model, item);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (!msg.startsWith('TRUNCATED_LENGTH')) {
+    if (!msg.startsWith('TRUNCATED_LENGTH') || Date.now() - startedAt > RETRY_BUDGET_MS) {
       throw err;
     }
     const retryRes = await callOpenRouter(apiKey, model, item, false, 4096);
@@ -458,33 +460,31 @@ export async function GET(request: Request) {
   const rawItems: RawItem[] = [];
   const feedStatus: Record<string, string> = {};
 
-  for (const feed of FEEDS) {
-    if (Date.now() - startedAt > TIME_BUDGET_MS) {
-      feedStatus[feed.source] = 'skipped_budget';
-      continue;
-    }
-    try {
-      const res = await fetch(feed.url, {
-        next: { revalidate: 0 },
-        signal: AbortSignal.timeout(8000),
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (compatible; FootballNewsBot/1.0)',
-          Accept: 'application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8',
-        },
-      });
-      if (!res.ok) {
-        feedStatus[feed.source] = `http_${res.status}`;
-        continue;
+  await Promise.allSettled(
+    FEEDS.map(async (feed) => {
+      try {
+        const res = await fetch(feed.url, {
+          next: { revalidate: 0 },
+          signal: AbortSignal.timeout(5000),
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (compatible; FootballNewsBot/1.0)',
+            Accept: 'application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8',
+          },
+        });
+        if (!res.ok) {
+          feedStatus[feed.source] = `http_${res.status}`;
+          return;
+        }
+        const xml = await res.text();
+        const parsed = parseRss(xml, feed.source);
+        feedStatus[feed.source] = `ok_${parsed.length}`;
+        rawItems.push(...parsed);
+      } catch (err) {
+        console.error(`Feed fetch failed (${feed.source}):`, err);
+        feedStatus[feed.source] = 'error';
       }
-      const xml = await res.text();
-      const parsed = parseRss(xml, feed.source);
-      feedStatus[feed.source] = `ok_${parsed.length}`;
-      rawItems.push(...parsed);
-    } catch (err) {
-      console.error(`Feed fetch failed (${feed.source}):`, err);
-      feedStatus[feed.source] = 'error';
-    }
-  }
+    })
+  );
 
   const uniqueItems = Array.from(
     new Map(rawItems.map((item) => [item.external_id, item])).values()
@@ -567,7 +567,7 @@ export async function GET(request: Request) {
     async (item) => {
       try {
         const [enriched, ogImage] = await Promise.all([
-          enrichWithOpenRouter(item),
+          enrichWithOpenRouter(item, startedAt),
           fetchOgImage(item.url),
         ]);
 
@@ -617,7 +617,7 @@ export async function GET(request: Request) {
   );
 
   const remainingSlots = Math.max(0, MAX_TOTAL_ENRICH - results.inserted);
-  if (remainingSlots > 0 && Date.now() - startedAt < TIME_BUDGET_MS) {
+  if (remainingSlots > 0 && Date.now() - startedAt < RETRY_BUDGET_MS) {
     const { data: pendingRows } = await supabase
       .from('articles')
       .select(
@@ -635,15 +635,18 @@ export async function GET(request: Request) {
       },
       async (row) => {
         try {
-          const enriched = await enrichWithOpenRouter({
-            source: row.source,
-            external_id: row.external_id,
-            url: row.url,
-            image_url: row.image_url,
-            title_en: row.title_en,
-            summary_en: row.summary_en ?? '',
-            published_at: row.published_at,
-          });
+          const enriched = await enrichWithOpenRouter(
+            {
+              source: row.source,
+              external_id: row.external_id,
+              url: row.url,
+              image_url: row.image_url,
+              title_en: row.title_en,
+              summary_en: row.summary_en ?? '',
+              published_at: row.published_at,
+            },
+            startedAt
+          );
 
           const { error } = await supabase
             .from('articles')
