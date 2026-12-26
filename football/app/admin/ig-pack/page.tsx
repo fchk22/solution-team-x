@@ -1,3 +1,4 @@
+import { Suspense } from 'react';
 import { cookies } from 'next/headers';
 import { notFound } from 'next/navigation';
 import Link from 'next/link';
@@ -19,7 +20,7 @@ type PostedRow = {
   posted_at: string | null;
 };
 
-export default async function IgPackPage() {
+async function IgPackContent() {
   const cookieStore = await cookies();
   const adminSecret = process.env.ADMIN_SECRET;
   const isAdmin =
@@ -70,6 +71,75 @@ export default async function IgPackPage() {
   ].join('\n');
 
   return (
+    <>
+      <section className="mb-8 grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
+        {slides.map((article, idx) => {
+          const posted = postedMap.get(article.id);
+          const cardUrl = `/api/og/card?articleId=${encodeURIComponent(article.id)}&slide=${idx + 1}`;
+
+          return (
+            <article
+              key={article.id}
+              className="flex flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-sm"
+            >
+              <div className="aspect-[4/5] w-full bg-zinc-100">
+                <img
+                  src={cardUrl}
+                  alt={article.title_en || `Slide ${idx + 1}`}
+                  className="h-full w-full object-cover"
+                />
+              </div>
+              <div className="flex flex-1 flex-col justify-between gap-3 p-4">
+                <div>
+                  <div className="mb-1 flex items-center justify-between text-xs text-zinc-500">
+                    <span>Slide {idx + 1} / {slides.length}</span>
+                    <span>
+                      {posted?.status === 'posted' ? 'Posted' : 'Draft'}
+                    </span>
+                  </div>
+                  <h2 className="line-clamp-2 text-sm font-semibold text-zinc-900">
+                    {article.title_zh_hk || article.title_en}
+                  </h2>
+                </div>
+                <div className="flex items-center justify-between gap-2 text-xs">
+                  <a
+                    href={cardUrl}
+                    download={`solx-slide-${idx + 1}.png`}
+                    className="rounded-md border border-zinc-300 px-2.5 py-1 font-medium text-zinc-700 hover:bg-zinc-100"
+                  >
+                    Download PNG
+                  </a>
+                  {article.url && (
+                    <a
+                      href={article.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-zinc-500 underline hover:text-zinc-800"
+                    >
+                      Source
+                    </a>
+                  )}
+                </div>
+              </div>
+            </article>
+          );
+        })}
+      </section>
+
+      <section className="rounded-2xl border border-zinc-200 bg-white p-5">
+        <h2 className="mb-2 text-sm font-semibold text-zinc-900">
+          Caption Draft
+        </h2>
+        <pre className="whitespace-pre-wrap rounded-xl bg-zinc-50 p-4 text-xs text-zinc-800">
+          {captionText}
+        </pre>
+      </section>
+    </>
+  );
+}
+
+export default function IgPackPage() {
+  return (
     <main className="min-h-screen bg-zinc-50 text-zinc-900">
       <div className="mx-auto max-w-5xl px-4 py-8 sm:px-6 lg:px-8">
         <header className="mb-8 flex flex-wrap items-center justify-between gap-4">
@@ -89,68 +159,20 @@ export default async function IgPackPage() {
           </Link>
         </header>
 
-        <section className="mb-8 grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
-          {slides.map((article, idx) => {
-            const posted = postedMap.get(article.id);
-            const cardUrl = `/api/og/card?articleId=${encodeURIComponent(article.id)}&slide=${idx + 1}`;
-
-            return (
-              <article
-                key={article.id}
-                className="flex flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-sm"
-              >
-                <div className="aspect-[4/5] w-full bg-zinc-100">
-                  <img
-                    src={cardUrl}
-                    alt={article.title_en || `Slide ${idx + 1}`}
-                    className="h-full w-full object-cover"
-                  />
-                </div>
-                <div className="flex flex-1 flex-col justify-between gap-3 p-4">
-                  <div>
-                    <div className="mb-1 flex items-center justify-between text-xs text-zinc-500">
-                      <span>Slide {idx + 1} / {slides.length}</span>
-                      <span>
-                        {posted?.status === 'posted' ? 'Posted' : 'Draft'}
-                      </span>
-                    </div>
-                    <h2 className="line-clamp-2 text-sm font-semibold text-zinc-900">
-                      {article.title_zh_hk || article.title_en}
-                    </h2>
-                  </div>
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <a
-                      href={cardUrl}
-                      download={`solx-slide-${idx + 1}.png`}
-                      className="rounded-md border border-zinc-300 px-2.5 py-1 font-medium text-zinc-700 hover:bg-zinc-100"
-                    >
-                      Download PNG
-                    </a>
-                    {article.url && (
-                      <a
-                        href={article.url}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-zinc-500 underline hover:text-zinc-800"
-                      >
-                        Source
-                      </a>
-                    )}
-                  </div>
-                </div>
-              </article>
-            );
-          })}
-        </section>
-
-        <section className="rounded-2xl border border-zinc-200 bg-white p-5">
-          <h2 className="mb-2 text-sm font-semibold text-zinc-900">
-            Caption Draft
-          </h2>
-          <pre className="whitespace-pre-wrap rounded-xl bg-zinc-50 p-4 text-xs text-zinc-800">
-            {captionText}
-          </pre>
-        </section>
+        <Suspense
+          fallback={
+            <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-3">
+              {Array.from({ length: 6 }).map((_, i) => (
+                <div
+                  key={i}
+                  className="aspect-[4/5] animate-pulse rounded-2xl border border-zinc-200 bg-white"
+                />
+              ))}
+            </div>
+          }
+        >
+          <IgPackContent />
+        </Suspense>
       </div>
     </main>
   );
