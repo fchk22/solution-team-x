@@ -2,8 +2,8 @@ name: Ingest Premier League News
 
 on:
   schedule:
-    # Every hour at :17 past the hour to avoid peak GitHub scheduler congestion
-    - cron: "17 * * * *"
+    # Every hour at :18 past the hour (e.g., 18:18 HKT / UTC+8)
+    - cron: "18 * * * *"
   workflow_dispatch: {}
 
 concurrency:
