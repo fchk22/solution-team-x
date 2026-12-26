@@ -44,12 +44,25 @@ async function ArticlesSection() {
   return <NewsFeed articles={articles} />;
 }
 
-export default async function HomePage() {
+async function AdminIgPackLink() {
   const cookieStore = await cookies();
   const adminSecret = process.env.ADMIN_SECRET;
   const isAdmin =
     Boolean(adminSecret) && cookieStore.get('solx_admin')?.value === adminSecret;
 
+  if (!isAdmin) return null;
+
+  return (
+    <Link
+      href="/admin/ig-pack"
+      className="rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-sm font-medium text-zinc-700 hover:bg-zinc-100"
+    >
+      IG Pack
+    </Link>
+  );
+}
+
+export default function HomePage() {
   return (
     <main className="min-h-screen bg-zinc-50 text-zinc-900">
       <div className="mx-auto max-w-6xl px-4 py-8 sm:px-6 lg:px-8">
@@ -57,14 +70,9 @@ export default async function HomePage() {
           <h1 className="text-3xl font-bold tracking-tight text-zinc-950">
             Premier League News
           </h1>
-          {isAdmin && (
-            <Link
-              href="/admin/ig-pack"
-              className="rounded-lg border border-zinc-300 bg-white px-3 py-1.5 text-sm font-medium text-zinc-700 hover:bg-zinc-100"
-            >
-              IG Pack
-            </Link>
-          )}
+          <Suspense fallback={null}>
+            <AdminIgPackLink />
+          </Suspense>
         </header>
 
         <Suspense
