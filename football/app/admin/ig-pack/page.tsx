@@ -3,8 +3,6 @@ import { notFound } from 'next/navigation';
 import Link from 'next/link';
 import { createClient } from '@/lib/supabase/server';
 
-export const dynamic = 'force-dynamic';
-
 type ArticleRow = {
   id: string;
   title_en: string | null;
